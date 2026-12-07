@@ -15,7 +15,7 @@ import zipfile
 
 from playwright.sync_api import sync_playwright
 
-VERSION = "4.30.3"
+VERSION = "4.30.4"
 
 # Cada "perfil" e um navegador diferente (Chrome ou Opera) - permite rodar 2
 # instancias do bot ao mesmo tempo, cada uma numa conta/navegador diferente
@@ -6370,6 +6370,7 @@ def fetch_build_code(context, vocation, level, config, log):
     o codigo (string) ou None se der erro."""
     try:
         site_page = context.new_page()
+        keep_browser_hidden()
     except Exception as error:
         if is_connection_dead_error(error):
             raise
@@ -6433,6 +6434,7 @@ def fetch_build_code(context, vocation, level, config, log):
         return None
     finally:
         site_page.close()
+        keep_browser_hidden()
 
 
 def fetch_build_code_headless(vocation, level, config, log):
@@ -6532,6 +6534,22 @@ def browser_top_windows(pid):
 
     user32.EnumWindows(callback, 0)
     return found
+
+
+def keep_browser_hidden():
+    """Se o bot escondeu o navegador, esconde de volta as janelas que aparecerem.
+    Abrir uma aba nova (consulta do otimizador de build) faz o Brave mostrar a
+    janela escondida - e ela ficava visivel/maximizada depois da consulta."""
+    if not browser_hidden() or BROWSER_WINDOW_MEMORY["pid"] is None:
+        return
+    import ctypes
+
+    user32 = ctypes.windll.user32
+    visible = [hwnd for hwnd, shown in browser_top_windows(BROWSER_WINDOW_MEMORY["pid"]) if shown]
+    for hwnd in visible:
+        user32.ShowWindow(hwnd, 0)  # SW_HIDE
+    known = BROWSER_WINDOW_MEMORY["hidden"]
+    BROWSER_WINDOW_MEMORY["hidden"] = known + [hwnd for hwnd in visible if hwnd not in known]
 
 
 def set_browser_hidden(hidden, log=print):
