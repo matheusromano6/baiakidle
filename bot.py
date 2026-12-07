@@ -15,7 +15,7 @@ import zipfile
 
 from playwright.sync_api import sync_playwright
 
-VERSION = "4.30.4"
+VERSION = "4.30.5"
 
 # Cada "perfil" e um navegador diferente (Chrome ou Opera) - permite rodar 2
 # instancias do bot ao mesmo tempo, cada uma numa conta/navegador diferente
@@ -6355,6 +6355,11 @@ def detect_vocation(full_name):
     return None
 
 
+# codigo de build valido, ex: 'BT1-S1392-AA100A0017A0A...'. Enquanto o site
+# calcula, o #buildCode mostra '-' - esse valor nao pode ser importado.
+BUILD_CODE_RE = re.compile(r"^BT\d+-[A-Z]\d+-[A-Za-z0-9]+$")
+
+
 def fetch_build_code(context, vocation, level, config, log):
     """Abre uma aba SEPARADA (mesmo navegador, nao mexe na aba do jogo) pro
     site otimizador (baiakidle-build-optimizer.pages.dev), preenche os
@@ -6425,10 +6430,18 @@ def fetch_build_code(context, vocation, level, config, log):
         if force_loot is not None and not force_loot.is_disabled() and force_loot.is_checked() != bool(config.get("force_loot")):
             force_loot.click(timeout=UI_CLICK_TIMEOUT_MS)
 
-        site_page.wait_for_timeout(800)  # recalculo do codigo e client-side, rapido, mas assincrono
-        code_el = site_page.query_selector("#buildCode")
-        code = (code_el.text_content() or "").strip() if code_el else ""
-        return code or None
+        # recalculo do codigo e client-side, rapido, mas assincrono: espera o
+        # #buildCode trazer um codigo de verdade (antes pegava o '-' de espera)
+        site_page.wait_for_timeout(800)
+        code = ""
+        for _ in range(20):  # ate ~6s
+            code_el = site_page.query_selector("#buildCode")
+            code = (code_el.text_content() or "").strip() if code_el else ""
+            if BUILD_CODE_RE.match(code):
+                return code
+            site_page.wait_for_timeout(300)
+        log(f"  Codigo de build invalido ('{code}') - nao importado.")
+        return None
     except Exception as error:
         log(f"  Erro ao consultar o otimizador de build: {error}")
         return None
