@@ -15,7 +15,7 @@ import zipfile
 
 from playwright.sync_api import sync_playwright
 
-VERSION = "4.30.7"
+VERSION = "4.30.8"
 
 # Cada "perfil" e um navegador diferente (Chrome ou Opera) - permite rodar 2
 # instancias do bot ao mesmo tempo, cada uma numa conta/navegador diferente
@@ -702,14 +702,14 @@ def _debug_port_has_page():
 
 
 def _find_game_tab():
-    """Aba do jogo no navegador (a do /jogar primeiro; senao outra do site, que
-    'leave_site_home' leva pro jogo). Ignora a wiki (#/...) e outros sites."""
+    """Aba do jogo (/jogar/) no navegador. A pagina inicial do site NAO conta:
+    ao reabrir, o navegador pode restaurar so a home (sem login de jogo) e o
+    bot ficava nela em vez de abrir o jogo. Ignora a wiki (#/...)."""
     with urllib.request.urlopen(f"{cdp_url()}/json/list", timeout=2) as response:
         tabs = [t for t in json.load(response) if t.get("type") == "page"]
-    for prefix in (GAME_URL, "https://baiakidle.com/"):
-        for tab in tabs:
-            if tab["url"].startswith(prefix) and "#/" not in tab["url"]:
-                return tab
+    for tab in tabs:
+        if tab["url"].startswith(GAME_URL) and "#/" not in tab["url"]:
+            return tab
     return None
 
 
