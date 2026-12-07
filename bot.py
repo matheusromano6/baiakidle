@@ -15,7 +15,7 @@ import zipfile
 
 from playwright.sync_api import sync_playwright
 
-VERSION = "4.30.2"
+VERSION = "4.30.3"
 
 # Cada "perfil" e um navegador diferente (Chrome ou Opera) - permite rodar 2
 # instancias do bot ao mesmo tempo, cada uma numa conta/navegador diferente
@@ -117,6 +117,8 @@ PAGE_RELOAD_INTERVAL_SECONDS = 1 * 3600  # de quanto em quanto tempo recarrega a
 # do limite, fecha o navegador inteiro e o laco de reconexao abre um novo.
 BROWSER_MEMORY_CHECK_SECONDS = 5 * 60
 BROWSER_RESTART_MB = 4000
+BROWSER_RESTART_GAP_SECONDS = 60 * 60  # tempo minimo entre dois reinicios por memoria
+RESTORED_TABS_WAIT_SECONDS = 5  # espera o navegador restaurar as abas antes de abrir a do jogo
 # Tempo que o Mercado/leilao pode ficar aberto antes do bot fechar sozinho
 # (ver dismiss_blocking_overlays) - da pro usuario usar ele na hora sem ser
 # expulso; so fecha se ficar aberto continuamente mais que isso (sinal de
@@ -699,6 +701,52 @@ def _debug_port_has_page():
         return True  # na duvida, trata como navegador em uso (nao encerra nada)
 
 
+def _find_game_tab():
+    """Aba do jogo no navegador (a do /jogar primeiro; senao outra do site, que
+    'leave_site_home' leva pro jogo). Ignora a wiki (#/...) e outros sites."""
+    with urllib.request.urlopen(f"{cdp_url()}/json/list", timeout=2) as response:
+        tabs = [t for t in json.load(response) if t.get("type") == "page"]
+    for prefix in (GAME_URL, "https://baiakidle.com/"):
+        for tab in tabs:
+            if tab["url"].startswith(prefix) and "#/" not in tab["url"]:
+                return tab
+    return None
+
+
+def ensure_game_tab(log, wait_seconds=0):
+    """Abre a aba do jogo SO se nao houver nenhuma. Antes a URL ia na linha de
+    comando e, com as abas antigas restauradas, cada reinicio somava mais uma
+    aba do jogo (a mesma conta em duas abas fica derrubando uma a outra)."""
+    try:
+        deadline = time.monotonic() + wait_seconds
+        tab = _find_game_tab()
+        while tab is None and time.monotonic() < deadline:
+            time.sleep(0.5)
+            tab = _find_game_tab()
+        if tab is None:
+            request = urllib.request.Request(f"{cdp_url()}/json/new?{GAME_URL}", method="PUT")
+            urllib.request.urlopen(request, timeout=10).close()
+        elif wait_seconds:  # acabou de abrir: a do jogo na frente (a de tras carrega devagar)
+            urllib.request.urlopen(f"{cdp_url()}/json/activate/{tab['id']}", timeout=10).close()
+    except Exception as error:
+        log(f"Erro ao abrir a aba do jogo: {error}")
+
+
+def close_duplicate_game_tabs(page, log):
+    """Deixa so a aba 'page' do jogo aberta; as de outros sites ficam. Barato
+    (lista local do Playwright). No IdleDeck cada pagina e' uma conta: nao mexe.
+    True se fechou alguma."""
+    if BROWSER_PROFILES[CURRENT_PROFILE].get("launcher"):
+        return False
+    closed = False
+    for other in page.context.pages:
+        if other is not page and (other.url.startswith(GAME_URL) or other.url == "https://baiakidle.com/"):
+            log("Fechando aba duplicada do jogo...")
+            other.close()
+            closed = True
+    return closed
+
+
 def profile_browser_memory_mb(profile_dir):
     """Soma a memoria (MB) de todos os processos do navegador aberto com este
     --user-data-dir. So Windows; fora dele (ou em erro) devolve 0."""
@@ -991,6 +1039,7 @@ def launch_browser(log=print):
     if is_debug_port_open():
         if _debug_port_has_page():
             log(f"{label} ja esta com a depuracao remota ativa.")
+            ensure_game_tab(log)
             return True
         # janela fechada mas o processo seguiu vivo (com --remote-debugging-port o
         # navegador nao encerra sozinho): sobra um "fantasma" sem aba, comendo
@@ -1029,12 +1078,13 @@ def launch_browser(log=print):
             "--disable-backgrounding-occluded-windows",
             "--disable-renderer-backgrounding",
         ]
-    subprocess.Popen(args + [GAME_URL])
+    subprocess.Popen(args)
 
     deadline = time.monotonic() + BROWSER_LAUNCH_TIMEOUT_SECONDS
     while time.monotonic() < deadline:
         if is_debug_port_open():
             log(f"{label} pronto.")
+            ensure_game_tab(log, RESTORED_TABS_WAIT_SECONDS)
             return True
         time.sleep(0.5)
 
@@ -1705,7 +1755,8 @@ def connect_game_page(playwright):
     deadline = time.monotonic() + CONNECT_GAME_PAGE_TIMEOUT_SECONDS
     while True:
         for context in browser.contexts:
-            for page in context.pages:
+            # a do /jogar primeiro (pode haver wiki/otimizador aberto em outra aba)
+            for page in sorted(context.pages, key=lambda p: not p.url.startswith(GAME_URL)):
                 if GAME_URL_PATTERN not in page.url:
                     continue
                 if needle:
@@ -7344,6 +7395,7 @@ def run(stop_event, flags, routines, log=print, pause_event=None):
     if pause_event is None:
         pause_event = threading.Event()
 
+    next_browser_restart = 0.0  # fora do laco: vale mesmo depois de reconectar
     while not stop_event.is_set():
         try:
             if not launch_browser(log):
@@ -7353,6 +7405,7 @@ def run(stop_event, flags, routines, log=print, pause_event=None):
             with sync_playwright() as playwright:
                 page = connect_game_page(playwright)
                 log(f"Conectado na aba: {page.url}")
+                close_duplicate_game_tabs(page, log)
                 ensure_game_loaded(page, log)
                 recover(page, log)
                 log(f"Bot iniciado (v{VERSION}).")
@@ -7360,13 +7413,22 @@ def run(stop_event, flags, routines, log=print, pause_event=None):
                 last_run = {routine["id"]: 0.0 for routine in routines}
                 next_hunt_check = 0.0
                 next_page_reload = time.monotonic() + PAGE_RELOAD_INTERVAL_SECONDS
-                next_memory_check = time.monotonic() + 60  # 1a vez cedo: pega logo a aba duplicada
+                next_memory_check = time.monotonic() + 60
                 while not stop_event.is_set():
                     if pause_event.is_set():
                         stop_event.wait(TICK_SECONDS)
                         continue
 
                     now = time.monotonic()
+                    # antes de tudo: com a conta em duas abas o jogo fica caindo
+                    try:
+                        if close_duplicate_game_tabs(page, log):
+                            next_memory_check = now + 60  # so mede depois da memoria liberar
+                    except Exception as error:
+                        if is_connection_dead_error(error):
+                            raise
+                        log(f"Erro ao fechar aba duplicada: {error}")
+
                     # confere ANTES de qualquer rotina - se o jogo caiu (tela
                     # de conexao perdida) ou voltou de treino offline (tela
                     # 'Bem-vindo de volta'), essas telas cobrem tudo e travam
@@ -7470,18 +7532,17 @@ def run(stop_event, flags, routines, log=print, pause_event=None):
                             next_page_reload = time.monotonic() + PAGE_RELOAD_INTERVAL_SECONDS
 
                     # IdleDeck fica de fora: nunca encerrar ele a forca (ver nota do IdleDeck)
-                    if now >= next_memory_check and not BROWSER_PROFILES[CURRENT_PROFILE].get("launcher"):
+                    if (
+                        now >= next_memory_check
+                        and now >= next_browser_restart
+                        and not BROWSER_PROFILES[CURRENT_PROFILE].get("launcher")
+                    ):
                         next_memory_check = now + BROWSER_MEMORY_CHECK_SECONDS
-                        # depois de um reinicio o navegador restaura as abas antigas E abre a
-                        # do jogo de novo: fecha as copias do jogo (mesma conta em 2 abas)
-                        for other in page.context.pages:
-                            if other is not page and GAME_URL_PATTERN in other.url:
-                                log("Fechando aba duplicada do jogo...")
-                                other.close()
                         if not (task_grinding() or TRAINING_MEMORY.get("waiting")):
                             memory_mb = profile_browser_memory_mb(profile_dir())
                             if memory_mb > BROWSER_RESTART_MB:
                                 log(f"Navegador usando {memory_mb} MB (limite {BROWSER_RESTART_MB} MB) - reiniciando o navegador...")
+                                next_browser_restart = now + BROWSER_RESTART_GAP_SECONDS
                                 _kill_profile_browser(profile_dir())
                                 raise RuntimeError("navegador reiniciado para liberar memoria")
 
