@@ -407,10 +407,18 @@ class BotGUI:
         self.update_button.configure(state="disabled", text="Verificando...")
 
         def worker():
-            info = bot.check_for_update(log=self.log)
+            try:
+                info = bot.check_for_update(log=self.log)
+            except RuntimeError as error:
+                self.root.after(0, lambda: self._on_check_failed(str(error)))
+                return
             self.root.after(0, lambda: self._on_check_result(info))
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def _on_check_failed(self, reason):
+        self.update_button.configure(state="normal", text="Atualizar")
+        self.log(f"Nao consegui checar atualizacoes agora ({reason}). Tente de novo daqui a pouco.")
 
     def _on_check_result(self, info):
         self.update_button.configure(state="normal", text="Atualizar")

@@ -15,7 +15,7 @@ import zipfile
 
 from playwright.sync_api import sync_playwright
 
-VERSION = "4.30.5"
+VERSION = "4.30.7"
 
 # Cada "perfil" e um navegador diferente (Chrome ou Opera) - permite rodar 2
 # instancias do bot ao mesmo tempo, cada uma numa conta/navegador diferente
@@ -384,9 +384,10 @@ def check_for_update(log=print):
     """Consulta a release mais recente no GitHub. Retorna
     {'version', 'asset_url', 'asset_name'} se houver uma versao MAIOR que a
     atual disponivel pro sistema operacional de quem esta chamando, ou None
-    (ja esta na ultima, ainda nao tem release nenhuma, SO nao tem build pra
-    esse SO, ou erro de rede - nunca trava o bot por causa disso, so' avisa
-    no log e segue sem atualizar)."""
+    (ja esta na ultima, ainda nao tem release nenhuma, ou SO nao tem build
+    pra esse SO). Se nao conseguir consultar o GitHub (ex: limite de
+    requisicoes 403), levanta RuntimeError - sem isso a tela dizia 'ja esta
+    na versao mais recente' sem ter checado nada."""
     try:
         request = urllib.request.Request(
             UPDATE_API_URL,
@@ -395,8 +396,7 @@ def check_for_update(log=print):
         with urllib.request.urlopen(request, timeout=8) as response:
             data = json.load(response)
     except Exception as error:
-        log(f"  Nao consegui checar atualizacoes: {error}")
-        return None
+        raise RuntimeError(str(error)) from error
 
     latest_tag = data.get("tag_name") or ""
     latest_version = _parse_version(latest_tag)
@@ -3198,7 +3198,16 @@ def buy_potions_now(page, names, log):
             page.wait_for_timeout(300)
         except Exception:
             pass
-        after ={p["name"]: p for p in read_merchant_potions(page)["potions"]}
+        # o jogo atualiza o botao 'limite diario' alguns segundos depois de
+        # confirmar: uma leitura imediata dava a pocao como falha mesmo ja
+        # comprada (confirmado no log: Fatal 'nao confirmada' e depois 'limite
+        # atingido' na tentativa seguinte). Espera ate' estabilizar (~6s).
+        after = {}
+        for _ in range(12):
+            after = {p["name"]: p for p in read_merchant_potions(page)["potions"]}
+            if all(after.get(p["name"], {}).get("status") == "limit" for p in to_buy):
+                break
+            page.wait_for_timeout(500)
         for potion in to_buy:
             if after.get(potion["name"], {}).get("status") == "limit":
                 result["bought"].append(potion["name"])
@@ -3386,7 +3395,9 @@ def execute_dom_potion_stock_step(page, step, log):
             BOSS_POTION_MEMORY["retry_after"][name] = now + POTION_BUY_RETRY_SECONDS
     state["potion_last_buy"] = last_buy
     save_state(state)
-    if result["bought"]:
+    # coleta sempre que tentou comprar: a compra pode cair na Caixa de entrada
+    # depois, ou ja ter sido feita antes - as pocoes precisam sair de la.
+    if result["bought"] or result["limit_reached"] or result["failed"]:
         collect_potions_from_inbox(page, log)
     return True
 
