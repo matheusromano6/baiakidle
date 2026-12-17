@@ -15,7 +15,7 @@ import zipfile
 
 from playwright.sync_api import sync_playwright
 
-VERSION = "4.30.8"
+VERSION = "4.30.9"
 
 # Cada "perfil" e um navegador diferente (Chrome ou Opera) - permite rodar 2
 # instancias do bot ao mesmo tempo, cada uma numa conta/navegador diferente
@@ -89,8 +89,18 @@ def cdp_url():
     return f"http://localhost:{cdp_port()}"
 
 
-GAME_URL = "https://baiakidle.com/jogar/"
+GAME_URL = "https://play.baiakidle.com/"  # o jogo saiu de baiakidle.com/jogar/ (dez/2026)
 GAME_URL_PATTERN = "baiakidle"
+
+
+def is_game_url(url):
+    """True se a URL e' a tela do jogo (play.baiakidle.com; o endereco antigo
+    baiakidle.com/jogar/ tambem conta). A home do site e a wiki (#/...) NAO."""
+    url = url or ""
+    if url.startswith(GAME_URL):
+        return True
+    # a wiki fica em baiakidle.com/#/... (nao e' o jogo)
+    return url.startswith("https://baiakidle.com/jogar/") and "#/" not in url
 BROWSER_LAUNCH_TIMEOUT_SECONDS = 20
 CONNECT_GAME_PAGE_TIMEOUT_SECONDS = 20
 
@@ -702,13 +712,13 @@ def _debug_port_has_page():
 
 
 def _find_game_tab():
-    """Aba do jogo (/jogar/) no navegador. A pagina inicial do site NAO conta:
+    """Aba do jogo no navegador (ver is_game_url). A pagina inicial do site NAO conta:
     ao reabrir, o navegador pode restaurar so a home (sem login de jogo) e o
     bot ficava nela em vez de abrir o jogo. Ignora a wiki (#/...)."""
     with urllib.request.urlopen(f"{cdp_url()}/json/list", timeout=2) as response:
         tabs = [t for t in json.load(response) if t.get("type") == "page"]
     for tab in tabs:
-        if tab["url"].startswith(GAME_URL) and "#/" not in tab["url"]:
+        if is_game_url(tab["url"]):
             return tab
     return None
 
@@ -740,7 +750,7 @@ def close_duplicate_game_tabs(page, log):
         return False
     closed = False
     for other in page.context.pages:
-        if other is not page and (other.url.startswith(GAME_URL) or other.url == "https://baiakidle.com/"):
+        if other is not page and (is_game_url(other.url) or other.url == "https://baiakidle.com/"):
             log("Fechando aba duplicada do jogo...")
             other.close()
             closed = True
@@ -816,7 +826,7 @@ def mark_chrome_profile_clean(profile_dir):
 # idle em "slots") nao expoe porta de depuracao sozinho. CONFIRMADO ao vivo: aberto
 # pela ativacao do pacote com '--remote-debugging-port=N' ele aceita o
 # argumento e o jogo de cada slot aparece como uma PAGINA normal (nao iframe)
-# em 'baiakidle.com/jogar/' - o resto do bot funciona igual. Matar os
+# em 'play.baiakidle.com' - o resto do bot funciona igual. Matar os
 # processos a forca ja deixou um subprocesso 'fantasma' que impedia reabrir o
 # app ("aplicativo sendo encerrado", 0x8000001A) - por isso o bot so pede pra
 # fechar pela janela (CloseMainWindow) e espera; nunca usa kill.
@@ -1755,8 +1765,8 @@ def connect_game_page(playwright):
     deadline = time.monotonic() + CONNECT_GAME_PAGE_TIMEOUT_SECONDS
     while True:
         for context in browser.contexts:
-            # a do /jogar primeiro (pode haver wiki/otimizador aberto em outra aba)
-            for page in sorted(context.pages, key=lambda p: not p.url.startswith(GAME_URL)):
+            # a do jogo primeiro (pode haver wiki/otimizador aberto em outra aba)
+            for page in sorted(context.pages, key=lambda p: not is_game_url(p.url)):
                 if GAME_URL_PATTERN not in page.url:
                     continue
                 if needle:
@@ -6840,19 +6850,19 @@ def leave_site_home(page, log):
     de volta' que aparece depois e' fechado ('Coletar') no proximo tick.
     True se estava fora do jogo."""
     try:
-        if "/jogar" in (page.url or ""):
+        if is_game_url(page.url):
             return False
         log("  A aba estava na pagina inicial do site - clicando em 'JOGAR AGORA'...")
         # ha mais de um link pra /jogar/ (o 'JOGAR' do menu fica escondido em
         # alguns layouts) - so o visivel ('JOGAR AGORA'); sem ele, abre direto.
-        link = page.locator('a[href="/jogar/"]:visible').first
+        link = page.locator('a[href*="jogar"]:visible, a[href*="play.baiakidle"]:visible').first
         try:
             link.click(timeout=UI_CLICK_TIMEOUT_MS)
         except Exception as error:
             if is_connection_dead_error(error):
                 raise
             page.goto(GAME_URL, wait_until="load", timeout=60000)
-        page.wait_for_url("**/jogar/**", timeout=30000)
+        page.wait_for_url(lambda u: is_game_url(u), timeout=30000)
         wait_game_ready(page, log)
     except Exception as error:
         if is_connection_dead_error(error):
