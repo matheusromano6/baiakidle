@@ -15,7 +15,7 @@ import zipfile
 
 from playwright.sync_api import sync_playwright
 
-VERSION = "4.30.9"
+VERSION = "4.30.11"
 
 # Cada "perfil" e um navegador diferente (Chrome ou Opera) - permite rodar 2
 # instancias do bot ao mesmo tempo, cada uma numa conta/navegador diferente
@@ -1467,9 +1467,12 @@ DEFAULT_ROUTINES = [
                 "label": "Esconder concluidos",
             },
             {
+                # some da tela na atualizacao de dez/2026 (fica marcado, escondido):
+                # opcional - sem ele na tela o passo so' e' pulado, nao interrompe a rotina
                 "type": "dom_ensure_checked",
                 "selector": 'label.cx-check:has-text("Esconder bloqueadas") input[type="checkbox"]',
                 "label": "Esconder bloqueadas",
+                "optional": True,
             },
             {
                 # tudo na aba Todas (com 'Entregaveis' ela ja inclui os
@@ -1922,8 +1925,12 @@ def execute_dom_ensure_checked_step(page, step, log):
     try:
         checkbox = page.query_selector(selector)
         if checkbox is None:
+            if step.get("optional"):
+                return True
             log(f"  Checkbox '{label}' nao encontrada.")
             return False
+        if step.get("optional") and not checkbox.is_visible():
+            return True  # filtro sumiu da tela: nao tem o que clicar
         if checkbox.is_checked():
             return True
         # alguns checkboxes customizados escondem o <input> real (tamanho quase
@@ -2456,6 +2463,9 @@ def codex_hunts_view(page, log):
             search.fill("", timeout=UI_CLICK_TIMEOUT_MS)
         for label in CODEX_FILTER_LABELS:
             checkbox = page.locator(f'label.cx-check:has-text("{label}") input[type="checkbox"]')
+            label_el = page.locator(f'label.cx-check:has-text("{label}")')
+            if not (label_el.count() and label_el.first.is_visible()):
+                continue  # filtro que nao esta na tela (ex: 'Esconder bloqueadas' em dez/2026)
             if checkbox.count() and checkbox.first.is_checked():
                 page.locator(f'label.cx-check:has-text("{label}")').first.click(timeout=UI_CLICK_TIMEOUT_MS)
                 unchecked.append(label)
@@ -4581,13 +4591,40 @@ BOSS_AMULET_EQUIP_PCT = "85"
 BOSS_AMULET_RESTORE_PCT = "90"
 
 
+def open_helper_preset(page, preset_label):
+    """Seleciona o preset (Hunt/Boss/PVP...) pra editar. Desde a atualizacao de
+    dez/2026 os presets ficam numa lista ('Presets'): cada linha tem o nome, um
+    interruptor e 'Editar' - clicar em 'Editar' abre o preset e fecha a lista.
+    '.helper-profilecur' mostra qual esta aberto. So' clica se ainda nao estiver nele."""
+    modal = page.locator("#helper-modal")
+    current = page.locator("#helper-modal .helper-profilecur")
+    if current.count() and current.first.text_content().strip() == preset_label:
+        return
+    rows = modal.locator(".helper-presets-row")
+    if not (rows.count() and rows.first.is_visible()):
+        modal.locator('.helper-profilebtn:has-text("Presets")').first.click(timeout=UI_CLICK_TIMEOUT_MS)
+        rows.first.wait_for(state="visible", timeout=UI_CLICK_TIMEOUT_MS)
+    for index in range(rows.count()):
+        row = rows.nth(index)
+        # a linha em uso traz '● Em uso agora' na mesma linha ('Hunt ● Em uso agora')
+        if row.inner_text().split("\n")[0].split("●")[0].strip() == preset_label:
+            row.locator('button:has-text("Editar")').first.click(timeout=UI_CLICK_TIMEOUT_MS)
+            page.wait_for_function(
+                "(name) => { const c = document.querySelector('#helper-modal .helper-profilecur'); return !!c && c.textContent.trim() === name }",
+                arg=preset_label, timeout=UI_CLICK_TIMEOUT_MS,
+            )
+            return
+    raise RuntimeError(f"preset '{preset_label}' nao esta na lista do Helper")
+
+
 def open_helper_equip_amulet(page, char_label, preset_label, log):
     """Abre o Helper (icone 'Helper' no topo, ao lado de Progressao) na aba
     Equipamento > Amuleto do personagem e preset pedidos ('Hunt'/'Boss'/'PVP')
     - deixa pronto pra ler/trocar os campos Emergencial/Padrao. CONFIRMADO ao
     vivo: '#tab-helper' abre o painel, '.bar-char' sao as abas de personagem
-    (uma por vocacao, span com a sigla tipo 'EK'), '.helper-profilebtn' e o
-    Hunt/Boss/PVP, '.helper-menubtn' e o menu esquerdo (inclui 'Equipamento').
+    (uma por vocacao, span com a sigla tipo 'EK'), os presets (Hunt/Boss/PVP...)
+    ficam na lista 'Presets' (ver open_helper_preset), '.helper-menubtn' e o
+    menu esquerdo (inclui 'Equipamento').
     Cada clique so' acontece se o estado ainda nao for o esperado (idempotente -
     nao reabre/retroca a toa se ja estiver na tela certa).
 
@@ -4618,11 +4655,8 @@ def open_helper_equip_amulet(page, char_label, preset_label, log):
             if active_char != char_label:
                 page.click(f'#helper-modal .im-card .bar-char:has(span:text-is("{char_label}"))', timeout=3000)
                 time.sleep(0.3)
-            active_tab = page.eval_on_selector(".helper-profilebtn.on", "el => el.textContent")
-            if active_tab != preset_label:
-                page.click(f'.helper-profilebtn:has-text("{preset_label}")', timeout=UI_CLICK_TIMEOUT_MS)
-                time.sleep(0.3)
-            active_menu = page.eval_on_selector(".helper-menubtn.on", "el => el.textContent")
+            open_helper_preset(page, preset_label)
+            active_menu = page.evaluate("() => { const b = document.querySelector('#helper-modal .helper-menubtn.on'); return b ? b.textContent : null }")
             if not active_menu or "Equipamento" not in active_menu:
                 page.click('.helper-menubtn:has-text("Equipamento")', timeout=UI_CLICK_TIMEOUT_MS)
                 time.sleep(0.3)
