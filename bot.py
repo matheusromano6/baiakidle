@@ -15,7 +15,7 @@ import zipfile
 
 from playwright.sync_api import sync_playwright
 
-VERSION = "4.30.11"
+VERSION = "4.31.0"
 
 # Cada "perfil" e um navegador diferente (Chrome ou Opera) - permite rodar 2
 # instancias do bot ao mesmo tempo, cada uma numa conta/navegador diferente
@@ -4132,6 +4132,8 @@ def execute_dom_boss_fight_step(page, step, stop_event, log, all_routines=None):
     name_selector = step.get("name_selector", ".boss-cell-name")
     go_selector = step.get("go_selector", ".boss-fight")
 
+    boss_check_deaths(page, log)  # morreu na luta de ontem? desce o nivel desse chefe antes de lutar
+
     BOSS_SLOTS_MEMORY["slots"] = None  # relê os Boss Slots uma vez por sequencia (o usuario pode ter mexido)
 
     target_name = None  # garante que exista mesmo se stop_event ja estiver setado ao entrar no laco
@@ -4308,9 +4310,12 @@ def execute_dom_boss_fight_step(page, step, stop_event, log, all_routines=None):
                         return False
             if sequence_started is None:
                 sequence_started = time.monotonic()
+            fight_difficulty, fight_key = boss_difficulty_for_fight(target_name, target_difficulty)
+            fight_started = time.time()
             fought = fight_one_boss(
-                page, stop_event, log, target_name, row_selector, name_selector, go_selector, target_difficulty
+                page, stop_event, log, target_name, row_selector, name_selector, go_selector, fight_difficulty
             )
+            boss_note_fight(target_name, fight_key, fight_started)
             if not fought:
                 restore_boss_amulet(page, log)
                 return False
@@ -4508,6 +4513,102 @@ def confirm_boss_difficulty(page, log, boss_difficulty=None):
         return False
 
 
+# Trava de nivel de chefe depois de morte. Morreu no chefe -> a proxima luta dele
+# desce 1 nivel (piso 1) e fica travada nesse nivel ate o usuario trocar a
+# dificuldade desse chefe. 'pending' guarda a ultima luta de cada chefe; a
+# Deathlist e conferida no comeco da proxima sequencia de chefes (1 luta por dia).
+BOSS_LEVEL_GUARD_KEY = "boss_level_guard"  # {chefe: {"level": int, "key": str}}
+BOSS_LEVEL_PENDING_KEY = "boss_level_pending"  # {chefe: {"level": int, "key": str, "at": epoch}}
+BOSS_LEVEL_USED = {}  # {chefe: nivel confirmado na tela de dificuldade} - preenchido por fight_one_boss
+
+
+def boss_difficulty_key(difficulty):
+    """Identifica a escolha do usuario pra esse chefe. 'Padrao' (None) depende da dificuldade geral."""
+    if difficulty is None:
+        return f"padrao|{boss_difficulty_config()}"
+    return str(difficulty)
+
+
+def boss_difficulty_for_fight(name, difficulty):
+    """(dificuldade a pedir pra luta, chave da escolha). Chefe travado por morte
+    usa o nivel travado enquanto a escolha do usuario for a mesma de quando travou."""
+    key = boss_difficulty_key(difficulty)
+    state = load_state()
+    guards = state.get(BOSS_LEVEL_GUARD_KEY) or {}
+    guard = guards.get(name)
+    if guard:
+        if guard.get("key") == key:
+            return int(guard["level"]), key
+        guards.pop(name)  # o usuario trocou a dificuldade desse chefe: solta a trava
+        state[BOSS_LEVEL_GUARD_KEY] = guards
+        save_state(state)
+    return difficulty, key
+
+
+def boss_note_fight(name, key, started_at):
+    """Guarda a luta que acabou de acontecer pra conferir a Deathlist depois.
+    Sem nivel confirmado (tela de dificuldade nao apareceu) nao tem como descer - nao guarda."""
+    level = BOSS_LEVEL_USED.pop(name, None)
+    if not level:
+        return
+    state = load_state()
+    pending = state.get(BOSS_LEVEL_PENDING_KEY) or {}
+    pending[name] = {"level": level, "key": key, "at": started_at}
+    state[BOSS_LEVEL_PENDING_KEY] = pending
+    save_state(state)
+
+
+def read_boss_deaths(page):
+    """[(nome do chefe, epoch da morte)] das mortes em chefe na Deathlist.
+    '#party-deaths' pede os dados de novo ao servidor (a aba sozinha mostra o
+    cache de quando foi aberta) e abre Cyclopedia > Personagem > Deathlist."""
+    try:
+        page.click("#party-deaths", timeout=UI_CLICK_TIMEOUT_MS)
+        page.wait_for_selector(".deaths-head", timeout=8000)
+        time.sleep(1.5)  # a lista chega por socket; espera ela atualizar
+        rows = page.evaluate(
+            """() => [...document.querySelectorAll('.deaths-row.boss')].map(r => [
+                (r.querySelector('.deaths-place') || {}).textContent || '',
+                (r.querySelector('.deaths-when') || {}).textContent || ''])"""
+        )
+    finally:
+        close_cyclopedia(page)
+    deaths = []
+    for name, when in rows:
+        try:
+            deaths.append((name.strip(), time.mktime(time.strptime(when.strip(), "%d/%m/%Y, %H:%M"))))
+        except ValueError:
+            continue
+    return deaths
+
+
+def boss_check_deaths(page, log):
+    """Confere as lutas pendentes na Deathlist. Morreu no chefe depois da luta ->
+    a proxima luta dele desce 1 nivel (piso 1) e fica travada."""
+    state = load_state()
+    pending = state.get(BOSS_LEVEL_PENDING_KEY) or {}
+    if not pending:
+        return
+    try:
+        deaths = read_boss_deaths(page)
+    except Exception as error:
+        if is_connection_dead_error(error):
+            raise
+        log(f"  Nao consegui ler a Deathlist ({error}) - confiro de novo na proxima sequencia de chefes.")
+        return
+    guards = state.get(BOSS_LEVEL_GUARD_KEY) or {}
+    for name, info in pending.items():
+        # minuto da Deathlist: tolera 60s de arredondamento
+        if not any(who == name and when >= info["at"] - 60 for who, when in deaths):
+            continue
+        new_level = max(1, int(info["level"]) - 1)
+        guards[name] = {"level": new_level, "key": info["key"]}
+        log(f"  Morte no chefe '{name}' (nivel {info['level']}): proxima luta no nivel {new_level}, travada ate voce trocar a dificuldade desse chefe.")
+    state[BOSS_LEVEL_GUARD_KEY] = guards
+    state[BOSS_LEVEL_PENDING_KEY] = {}
+    save_state(state)
+
+
 def fight_one_boss(page, stop_event, log, target_name, row_selector, name_selector, go_selector, boss_difficulty=None):
     """Enfrenta UM chefe especifico (ja confirmado pronto pelo chamador) e
     espera o combate de verdade acontecer (barra de vida aparecer e sumir).
@@ -4545,6 +4646,8 @@ def fight_one_boss(page, stop_event, log, target_name, row_selector, name_select
     level = confirm_boss_difficulty(page, log, boss_difficulty)
     if level is False:
         return False
+    if isinstance(level, int) and level > 0:
+        BOSS_LEVEL_USED[target_name] = level
     log(f"  Enfrentando '{target_name}'" + (f" (dificuldade {level})" if level else "") + "...")
 
     # espera o combate comecar (a barra de vida do chefe aparecer)
